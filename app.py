@@ -1,5 +1,5 @@
 """
-Streamlit PDF Tools: Flatten and Merge
+Streamlit PDF Tools: Flatten, Merge, and Extract
 
 Features:
 1. Single PDF Flatten
@@ -11,6 +11,11 @@ Features:
    Combines multiple PDFs by copying pages directly into one PDF. This does not
    rasterize pages, so original page quality, page size, and orientation are
    preserved as much as PyMuPDF's PDF copy operation allows.
+
+3. Extract Pages Only
+   Copies selected pages from one PDF into a new PDF without rasterization. This
+   is useful for extracting a single page or a page range from a large PDF while
+   preserving original quality, size, orientation, and selectable text.
 
 Run:
     streamlit run app.py
@@ -24,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
+import re
 
 try:
     import pymupdf
@@ -36,6 +42,7 @@ except ImportError:  # PyMuPDF used to commonly be imported as fitz
 
 ProgressCallback = Callable[[int, int, int, int], None]
 MergeProgressCallback = Callable[[str, int, int, int], None]
+ExtractProgressCallback = Callable[[int, int, int], None]
 
 
 @dataclass(frozen=True)
@@ -73,6 +80,15 @@ class MergeResult:
     total_pages: int
     output_size_bytes: int
     entries: list[MergeEntry]
+
+
+@dataclass(frozen=True)
+class ExtractResult:
+    pdf_bytes: bytes
+    source_pages: int
+    extracted_pages: int
+    selected_pages: list[int]
+    output_size_bytes: int
 
 
 def _open_pdf_from_bytes(pdf_bytes: bytes, password: str | None = None) -> pymupdf.Document:
@@ -280,6 +296,116 @@ def merge_pdf_bytes(
     )
 
 
+def parse_page_ranges(range_text: str, page_count: int) -> list[int]:
+    """Parse human-friendly 1-based page ranges into a page-number list.
+
+    Supported examples:
+    - "11"
+    - "11-15"
+    - "P11-P15"
+    - "1-3, 8, 10-12"
+
+    The output list preserves the user's order. Duplicate pages are allowed, so
+    a range like "2,2,3" will intentionally create a 3-page output.
+    """
+    cleaned = range_text.strip()
+    if not cleaned:
+        raise ValueError("Enter at least one page number or page range.")
+
+    selected_pages: list[int] = []
+    parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+
+    for part in parts:
+        normalized = re.sub(r"(?i)\bpages?\b", "", part)
+        normalized = re.sub(r"(?i)\bp\s*", "", normalized)
+        normalized = normalized.replace("–", "-").replace("—", "-").strip()
+        normalized = re.sub(r"\s+", "", normalized)
+
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", normalized)
+        if not match:
+            raise ValueError(
+                f"Invalid page range: {part!r}. Use formats like 11, 11-15, or 1-3, 8, 10-12."
+            )
+
+        start = int(match.group(1))
+        end = int(match.group(2) or start)
+
+        if start < 1 or end < 1:
+            raise ValueError("Page numbers start at 1.")
+        if start > end:
+            raise ValueError(f"Invalid range {part!r}: start page is greater than end page.")
+        if end > page_count:
+            raise ValueError(
+                f"Range {part!r} exceeds the PDF page count ({page_count} pages)."
+            )
+
+        selected_pages.extend(range(start, end + 1))
+
+    if not selected_pages:
+        raise ValueError("No valid pages were selected.")
+
+    return selected_pages
+
+
+def compact_page_selection_label(selected_pages: list[int], max_items: int = 20) -> str:
+    """Return a compact display label for selected pages."""
+    if not selected_pages:
+        return "None"
+    if len(selected_pages) <= max_items:
+        return ", ".join(str(page) for page in selected_pages)
+    shown = ", ".join(str(page) for page in selected_pages[:max_items])
+    return f"{shown}, ... (+{len(selected_pages) - max_items} more)"
+
+
+def extract_pdf_pages_bytes(
+    pdf_bytes: bytes,
+    *,
+    selected_pages: list[int],
+    password: str | None = None,
+    progress_callback: ExtractProgressCallback | None = None,
+) -> ExtractResult:
+    """Extract selected pages by copying pages directly, without rasterizing.
+
+    This preserves original page quality, page dimensions, orientation, and
+    selectable text. It is not a security flattening operation.
+    """
+    if not selected_pages:
+        raise ValueError("Select at least one page to extract.")
+
+    src = _open_pdf_from_bytes(pdf_bytes, password=password)
+    dst = pymupdf.open()
+
+    try:
+        source_pages = src.page_count
+        if source_pages == 0:
+            raise ValueError("The uploaded PDF has no pages.")
+
+        for output_index, source_page_number in enumerate(selected_pages, start=1):
+            if source_page_number < 1 or source_page_number > source_pages:
+                raise ValueError(
+                    f"Selected page {source_page_number} is outside the valid range 1-{source_pages}."
+                )
+
+            # Direct page copy: no rasterization, no DPI, no image recompression.
+            dst.insert_pdf(src, from_page=source_page_number - 1, to_page=source_page_number - 1)
+
+            if progress_callback is not None:
+                progress_callback(output_index, len(selected_pages), source_page_number)
+
+        output_bytes = dst.tobytes(deflate=True, garbage=4)
+    finally:
+        dst.close()
+        src.close()
+
+    return ExtractResult(
+        pdf_bytes=output_bytes,
+        source_pages=source_pages,
+        extracted_pages=len(selected_pages),
+        selected_pages=selected_pages,
+        output_size_bytes=len(output_bytes),
+    )
+
+
 def make_flatten_output_name(original_name: str) -> str:
     """Return <stem>_FLATTENED.pdf for Streamlit downloads."""
     path = Path(original_name)
@@ -294,6 +420,17 @@ def make_merge_output_name(uploaded_names: list[str]) -> str:
         return f"{stem}_MERGED.pdf"
     first_stem = Path(uploaded_names[0]).stem or "merged"
     return f"{first_stem}_plus_{len(uploaded_names) - 1}_files_MERGED.pdf"
+
+
+def make_extract_output_name(original_name: str, range_text: str) -> str:
+    """Return <stem>_P<range>_EXTRACTED.pdf for Streamlit downloads."""
+    stem = Path(original_name).stem or "extracted"
+    cleaned = range_text.strip() or "pages"
+    cleaned = re.sub(r"[^0-9A-Za-z,-]+", "_", cleaned)
+    cleaned = cleaned.strip("_")[:60] or "pages"
+    if not cleaned.upper().startswith("P"):
+        cleaned = "P" + cleaned
+    return f"{stem}_{cleaned}_EXTRACTED.pdf"
 
 
 def format_size(num_bytes: int) -> str:
@@ -583,13 +720,146 @@ def render_merge_only_tab() -> None:
             status_box.error(str(exc))
 
 
+def render_extract_pages_tab() -> None:
+    import streamlit as st
+
+    st.subheader("Extract Pages Only")
+    st.caption(
+        "Extract selected pages from one PDF into a new PDF without flattening. This preserves quality, size, orientation, and selectable text."
+    )
+
+    with st.expander("What this mode does and does not do", expanded=False):
+        st.markdown(
+            """
+            - Copies selected pages directly into a new PDF.
+            - Does **not** rasterize pages.
+            - Does **not** apply DPI or JPEG/PNG compression.
+            - Keeps the original page size and orientation of extracted pages.
+            - Does **not** remove selectable text. Use the flatten tab after extraction if text removal is required.
+            - Useful for large reports where only a single page or a small range is needed.
+            """
+        )
+
+    uploaded_file = st.file_uploader("Choose one PDF", type=["pdf"], key="extract_uploader")
+
+    password = st.text_input(
+        "PDF password, if needed",
+        type="password",
+        help="Leave blank for normal PDFs.",
+        key="extract_password",
+    )
+
+    if uploaded_file is None:
+        st.info("Upload a PDF to begin.")
+        return
+
+    pdf_bytes = uploaded_file.getvalue()
+
+    try:
+        info = inspect_pdf_bytes(pdf_bytes, filename=uploaded_file.name, password=password or None)
+    except Exception as exc:
+        st.error(f"Could not read PDF: {exc}")
+        return
+
+    st.markdown("#### Input")
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Filename", uploaded_file.name)
+    col2.metric("Pages", info.page_count)
+    col3.metric("Page size", info.page_size_summary)
+    col4.metric("Orientation", info.orientation_summary)
+    st.caption(f"Input size: {format_size(len(pdf_bytes))}")
+
+    range_text = st.text_input(
+        "Page range to extract",
+        placeholder="Example: 11-15 or 11 or 1-3, 8, 10-12",
+        help="Use 1-based page numbers. You may write P11-15, 11, or comma-separated ranges.",
+        key="extract_range",
+    )
+
+    selected_pages: list[int] | None = None
+    if range_text.strip():
+        try:
+            selected_pages = parse_page_ranges(range_text, info.page_count)
+            preview = compact_page_selection_label(selected_pages)
+            st.success(f"Selected {len(selected_pages)} output page(s): {preview}")
+
+            if len(selected_pages) <= 100:
+                preview_rows = [
+                    {"Output page": output_page, "Source page": source_page}
+                    for output_page, source_page in enumerate(selected_pages, start=1)
+                ]
+                st.dataframe(preview_rows, use_container_width=True, hide_index=True)
+            else:
+                st.info("Preview table hidden because more than 100 pages were selected.")
+        except Exception as exc:
+            st.error(str(exc))
+            selected_pages = None
+    else:
+        st.info("Enter a page or range. Example: 11-15 creates a new 5-page PDF.")
+
+    if st.button(
+        "Extract selected pages",
+        type="primary",
+        key="extract_button",
+        disabled=selected_pages is None,
+    ):
+        if selected_pages is None:
+            st.error("Enter a valid page range first.")
+            return
+
+        progress_bar = st.progress(0, text="Starting extraction...")
+        status_box = st.empty()
+
+        def update_extract_progress(output_page: int, total_pages: int, source_page: int) -> None:
+            progress = output_page / total_pages
+            progress_bar.progress(
+                progress,
+                text=f"Copied source page {source_page} as output page {output_page}/{total_pages}",
+            )
+
+        try:
+            with st.spinner("Extracting pages..."):
+                result = extract_pdf_pages_bytes(
+                    pdf_bytes,
+                    selected_pages=selected_pages,
+                    password=password or None,
+                    progress_callback=update_extract_progress,
+                )
+
+            progress_bar.progress(1.0, text="Done")
+            status_box.success("Pages extracted successfully without flattening.")
+
+            out_col1, out_col2, out_col3 = st.columns(3)
+            out_col1.metric("Source pages", result.source_pages)
+            out_col2.metric("Extracted pages", result.extracted_pages)
+            out_col3.metric("Output size", format_size(result.output_size_bytes))
+
+            st.warning(
+                "Extract-only output may still contain selectable text, links, annotations, or form data from the original PDF pages."
+            )
+
+            output_name = make_extract_output_name(uploaded_file.name, range_text)
+            st.download_button(
+                label="Download extracted PDF",
+                data=result.pdf_bytes,
+                file_name=output_name,
+                mime="application/pdf",
+                type="primary",
+                key="extract_download",
+            )
+
+        except Exception as exc:
+            progress_bar.empty()
+            status_box.error(str(exc))
+
+
 def render_app() -> None:
     import streamlit as st
 
     st.set_page_config(page_title="PDF Tools", page_icon="📄", layout="wide")
 
     st.title("PDF Tools")
-    st.caption("Flatten PDFs for secure visual sharing, or merge PDFs without changing page quality.")
+    st.caption("Flatten PDFs for secure visual sharing, merge PDFs, or extract selected pages without changing page quality.")
 
     with st.expander("Security and privacy note", expanded=False):
         st.markdown(
@@ -597,15 +867,17 @@ def render_app() -> None:
             - If you deploy this on Streamlit Community Cloud, uploaded PDFs are processed on the server running the app.
             - For confidential CSOC or customer reports, consider local Streamlit or private/internal hosting.
             - Flattening removes extractable text by rasterizing pages.
-            - Merge-only does not remove text or hidden PDF objects; it is for combining files while preserving quality.
+            - Merge-only and extract-only do not remove text or hidden PDF objects; they preserve quality while copying pages.
             """
         )
 
-    tab1, tab2 = st.tabs(["Single PDF Flatten", "Merge PDFs Only"])
+    tab1, tab2, tab3 = st.tabs(["Single PDF Flatten", "Merge PDFs Only", "Extract Pages Only"])
     with tab1:
         render_single_flatten_tab()
     with tab2:
         render_merge_only_tab()
+    with tab3:
+        render_extract_pages_tab()
 
 
 if __name__ == "__main__":
